@@ -1,0 +1,1256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Drive Ahead! - Car Battle Arena</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <!-- Matter.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.18.0/matter.min.js"></script>
+    <style>
+        body { margin: 0; padding: 0; overflow: hidden; }
+        canvas { display: block; }
+        .particle {
+            position: absolute;
+            pointer-events: none;
+            border-radius: 2px;
+        }
+        @keyframes slow-motion {
+            from { filter: sepia(1) hue-rotate(180deg); }
+            to { filter: sepia(0) hue-rotate(0deg); }
+        }
+        .slow-motion {
+            animation: slow-motion 1s ease-out;
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-white">
+    <div id="root"></div>
+
+    <script type="module">
+        const { useState, useEffect, useRef, useCallback } = React;
+
+        // ===== COLLISION CATEGORIES =====
+        const CATEGORIES = {
+            DEFAULT: 0x0001,
+            GROUND: 0x0002,
+            P1_BODY: 0x0004,
+            P1_HEAD: 0x0008,
+            P2_BODY: 0x0010,
+            P2_HEAD: 0x0020,
+            DEATH_SENSOR: 0x0040,
+            PARTICLE: 0x0080
+        };
+
+        // ===== GAME CONSTANTS =====
+        const GAME_WIDTH = 1200;
+        const GAME_HEIGHT = 800;
+        const P1_START = { x: 300, y: 400 };
+        const P2_START = { x: 900, y: 400 };
+        const MAX_ROUND_TIME = 15000; // 15 seconds
+        const KNOCKOUT_IMPULSE = 24.0;
+
+        // ===== PARTICLE SYSTEM =====
+        class ParticleSystem {
+            constructor() {
+                this.particles = [];
+            }
+
+            createExplosion(x, y, color, count = 50) {
+                for (let i = 0; i < count; i++) {
+                    const angle = Math.random() * Math.PI * 2;
+                    const speed = 2 + Math.random() * 8;
+                    const size = 4 + Math.random() * 8;
+                    const lifetime = 500 + Math.random() * 1000;
+                    
+                    this.particles.push({
+                        x, y,
+                        vx: Math.cos(angle) * speed,
+                        vy: Math.sin(angle) * speed,
+                        size,
+                        color,
+                        life: lifetime,
+                        maxLife: lifetime,
+                        rotation: Math.random() * Math.PI * 2,
+                        rotationSpeed: (Math.random() - 0.5) * 0.2
+                    });
+                }
+            }
+
+            update(deltaTime) {
+                for (let i = this.particles.length - 1; i >= 0; i--) {
+                    const p = this.particles[i];
+                    p.x += p.vx;
+                    p.y += p.vy;
+                    p.vy += 0.1; // gravity
+                    p.vx *= 0.98; // friction
+                    p.vy *= 0.98;
+                    p.life -= deltaTime;
+                    p.rotation += p.rotationSpeed;
+                    
+                    if (p.life <= 0) {
+                        this.particles.splice(i, 1);
+                    }
+                }
+            }
+
+            render(ctx) {
+                this.particles.forEach(p => {
+                    const alpha = p.life / p.maxLife;
+                    ctx.save();
+                    ctx.translate(p.x, p.y);
+                    ctx.rotate(p.rotation);
+                    ctx.fillStyle = p.color.replace(')', `, ${alpha})`).replace('rgb', 'rgba');
+                    ctx.fillRect(-p.size/2, -p.size/2, p.size, p.size);
+                    ctx.restore();
+                });
+            }
+        }
+
+        // ===== PROCEDURAL CAR GENERATOR =====
+        class CarGenerator {
+            static generateCar(engine, position, playerNumber) {
+                // Random parameters
+                const wheelRadius = 20 + Math.random() * 15; // 20-35px
+                const chassisWidth = 80 + Math.random() * 40; // 80-120px
+                const chassisHeight = 30 + Math.random() * 40; // 30-70px
+                
+                // Player-specific color schemes
+                const colors = playerNumber === 1 ? {
+                    chassis: `hsl(${200 + Math.random() * 40}, 80%, 50%)`, // Blue-ish
+                    wheel: `hsl(${200 + Math.random() * 40}, 60%, 40%)`,
+                    head: `hsl(${220 + Math.random() * 20}, 100%, 60%)`
+                } : {
+                    chassis: `hsl(${0 + Math.random() * 40}, 80%, 50%)`, // Red-ish
+                    wheel: `hsl(${0 + Math.random() * 40}, 60%, 40%)`,
+                    head: `hsl(${10 + Math.random() * 20}, 100%, 60%)`
+                };
+
+                // Generate random convex hull for chassis
+                const vertices = [];
+                const points = 5 + Math.floor(Math.random() * 4); // 5-8 points
+                
+                for (let i = 0; i < points; i++) {
+                    const angle = (i / points) * Math.PI * 2;
+                    const radius = 0.5 + Math.random() * 0.5; // 0.5-1.0
+                    vertices.push({
+                        x: Math.cos(angle) * chassisWidth * radius,
+                        y: Math.sin(angle) * chassisHeight * radius
+                    });
+                }
+                
+                // Create convex hull using Matter.js Vertices
+                const hull = Matter.Vertices.hull(vertices);
+                
+                // Create chassis body
+                const chassis = Matter.Bodies.fromVertices(
+                    position.x,
+                    position.y - wheelRadius - 5,
+                    [hull],
+                    {
+                        label: `chassis_${playerNumber}`,
+                        density: 0.005,
+                        friction: 0.1,
+                        restitution: 0.2,
+                        render: { fillStyle: colors.chassis },
+                        collisionFilter: {
+                            category: playerNumber === 1 ? CATEGORIES.P1_BODY : CATEGORIES.P2_BODY,
+                            mask: CATEGORIES.GROUND | 
+                                  (playerNumber === 1 ? CATEGORIES.P2_BODY | CATEGORIES.P2_HEAD : 
+                                                       CATEGORIES.P1_BODY | CATEGORIES.P1_HEAD) |
+                                  CATEGORIES.DEFAULT | CATEGORIES.DEATH_SENSOR
+                        }
+                    }
+                );
+
+                // Create wheels
+                const wheelOffsetX = chassisWidth * 0.3;
+                const wheelY = position.y + 5;
+                
+                const leftWheel = Matter.Bodies.circle(
+                    position.x - wheelOffsetX,
+                    wheelY,
+                    wheelRadius,
+                    {
+                        label: `wheel_left_${playerNumber}`,
+                        density: 0.001,
+                        friction: 0.95,
+                        restitution: 0.2,
+                        render: { fillStyle: colors.wheel },
+                        collisionFilter: {
+                            category: playerNumber === 1 ? CATEGORIES.P1_BODY : CATEGORIES.P2_BODY,
+                            mask: CATEGORIES.GROUND | 
+                                  (playerNumber === 1 ? CATEGORIES.P2_BODY | CATEGORIES.P2_HEAD : 
+                                                       CATEGORIES.P1_BODY | CATEGORIES.P1_HEAD) |
+                                  CATEGORIES.DEFAULT | CATEGORIES.DEATH_SENSOR
+                        }
+                    }
+                );
+
+                const rightWheel = Matter.Bodies.circle(
+                    position.x + wheelOffsetX,
+                    wheelY,
+                    wheelRadius,
+                    {
+                        label: `wheel_right_${playerNumber}`,
+                        density: 0.001,
+                        friction: 0.95,
+                        restitution: 0.2,
+                        render: { fillStyle: colors.wheel },
+                        collisionFilter: wheelLeft.collisionFilter
+                    }
+                );
+
+                // Create head (hitbox)
+                const head = Matter.Bodies.circle(
+                    position.x,
+                    position.y - chassisHeight * 0.8,
+                    12,
+                    {
+                        label: `head_${playerNumber}`,
+                        density: 0.001,
+                        isSensor: true,
+                        render: { fillStyle: colors.head },
+                        collisionFilter: {
+                            category: playerNumber === 1 ? CATEGORIES.P1_HEAD : CATEGORIES.P2_HEAD,
+                            mask: CATEGORIES.GROUND | 
+                                  (playerNumber === 1 ? CATEGORIES.P2_BODY : CATEGORIES.P1_BODY) |
+                                  CATEGORIES.DEFAULT | CATEGORIES.DEATH_SENSOR
+                        }
+                    }
+                );
+
+                // Create suspension constraints
+                const suspensionStiffness = 0.1 + Math.random() * 0.2; // 0.1-0.3
+                const suspensionDamping = 0.05 + Math.random() * 0.1; // 0.05-0.15
+                
+                const leftSuspension = Matter.Constraint.create({
+                    bodyA: chassis,
+                    bodyB: leftWheel,
+                    pointA: { x: -wheelOffsetX, y: wheelRadius },
+                    pointB: { x: 0, y: 0 },
+                    stiffness: suspensionStiffness,
+                    damping: suspensionDamping,
+                    length: 0
+                });
+
+                const rightSuspension = Matter.Constraint.create({
+                    bodyA: chassis,
+                    bodyB: rightWheel,
+                    pointA: { x: wheelOffsetX, y: wheelRadius },
+                    pointB: { x: 0, y: 0 },
+                    stiffness: suspensionStiffness,
+                    damping: suspensionDamping,
+                    length: 0
+                });
+
+                // Connect head to chassis
+                const headJoint = Matter.Constraint.create({
+                    bodyA: chassis,
+                    bodyB: head,
+                    pointA: { x: 0, y: -chassisHeight * 0.4 },
+                    pointB: { x: 0, y: 0 },
+                    stiffness: 1,
+                    damping: 0.1,
+                    length: 0
+                });
+
+                return {
+                    chassis,
+                    wheels: [leftWheel, rightWheel],
+                    head,
+                    constraints: [leftSuspension, rightSuspension, headJoint],
+                    colors,
+                    playerNumber,
+                    isAlive: true,
+                    lastWheelTorque: 0
+                };
+            }
+        }
+
+        // ===== CAR CONTROLLER =====
+        class CarController {
+            constructor(car, isPlayerOne = true) {
+                this.car = car;
+                this.isPlayerOne = isPlayerOne;
+                this.keys = {
+                    left: false,
+                    right: false
+                };
+                this.airControlTorque = 0.0005;
+                this.wheelTorque = 0.0008;
+            }
+
+            update() {
+                if (!this.car.isAlive) return;
+
+                const { chassis, wheels } = this.car;
+                
+                // Apply wheel torque based on input
+                let torque = 0;
+                if (this.keys.left) torque -= this.wheelTorque;
+                if (this.keys.right) torque += this.wheelTorque;
+                
+                // Apply torque to wheels
+                wheels.forEach(wheel => {
+                    Matter.Body.applyForce(wheel, wheel.position, {
+                        x: torque * Math.cos(chassis.angle - Math.PI/2),
+                        y: torque * Math.sin(chassis.angle - Math.PI/2)
+                    });
+                });
+                
+                this.car.lastWheelTorque = torque;
+
+                // Air control - slight rotation adjustment
+                const isOnGround = Math.abs(chassis.velocity.y) < 0.1;
+                if (!isOnGround && torque !== 0) {
+                    Matter.Body.applyForce(chassis, chassis.position, {
+                        x: torque * 0.1 * Math.cos(chassis.angle),
+                        y: torque * 0.1 * Math.sin(chassis.angle)
+                    });
+                }
+            }
+
+            setKey(key, pressed) {
+                if (this.isPlayerOne) {
+                    if (key === 'a') this.keys.left = pressed;
+                    if (key === 'd') this.keys.right = pressed;
+                } else {
+                    if (key === 'ArrowLeft') this.keys.left = pressed;
+                    if (key === 'ArrowRight') this.keys.right = pressed;
+                }
+            }
+        }
+
+        // ===== AI CONTROLLER =====
+        class AIController {
+            constructor(car, targetCar) {
+                this.car = car;
+                this.target = targetCar;
+                this.state = 'neutral';
+                this.stateTimer = 0;
+                this.stuckTimer = 0;
+                this.lastVelocity = 0;
+            }
+
+            update(deltaTime) {
+                if (!this.car.isAlive || !this.target.isAlive) return;
+
+                const { chassis } = this.car;
+                const targetChassis = this.target.chassis;
+                
+                // Self-righting logic
+                if (Math.abs(chassis.angle) > Math.PI/4) { // > 45 degrees
+                    const correctionTorque = chassis.angle > 0 ? -0.001 : 0.001;
+                    Matter.Body.applyForce(chassis, chassis.position, {
+                        x: correctionTorque * Math.cos(chassis.angle),
+                        y: correctionTorque * Math.sin(chassis.angle)
+                    });
+                }
+
+                // Calculate relative position
+                const dx = targetChassis.position.x - chassis.position.x;
+                const dy = targetChassis.position.y - chassis.position.y;
+                
+                // Aggression/defense logic
+                if (dy > 50) { // Target is below us
+                    // Drive forward to crush
+                    this.car.controller.keys.right = dx > 0;
+                    this.car.controller.keys.left = dx <= 0;
+                } else if (dy < -50) { // Target is above us
+                    // Reverse/brake to avoid head hit
+                    this.car.controller.keys.right = dx < 0;
+                    this.car.controller.keys.left = dx >= 0;
+                } else {
+                    // Neutral - move toward target
+                    this.car.controller.keys.right = dx > 0;
+                    this.car.controller.keys.left = dx <= 0;
+                }
+
+                // Stuck detection
+                const currentVelocity = Math.sqrt(
+                    chassis.velocity.x * chassis.velocity.x + 
+                    chassis.velocity.y * chassis.velocity.y
+                );
+                
+                if (Math.abs(currentVelocity - this.lastVelocity) < 0.1) {
+                    this.stuckTimer += deltaTime;
+                    if (this.stuckTimer > 2000) { // 2 seconds stuck
+                        // Wiggle to unstick
+                        this.car.controller.keys.left = !this.car.controller.keys.left;
+                        this.car.controller.keys.right = !this.car.controller.keys.right;
+                        if (this.stuckTimer > 2500) {
+                            this.stuckTimer = 0;
+                        }
+                    }
+                } else {
+                    this.stuckTimer = 0;
+                }
+                
+                this.lastVelocity = currentVelocity;
+            }
+        }
+
+        // ===== PROCEDURAL LEVEL GENERATOR =====
+        class LevelGenerator {
+            static generateLevel(world) {
+                const bodies = [];
+                
+                // Base floor
+                const floor = Matter.Bodies.rectangle(
+                    GAME_WIDTH/2,
+                    GAME_HEIGHT - 50,
+                    GAME_WIDTH,
+                    100,
+                    {
+                        isStatic: true,
+                        render: { fillStyle: '#4A5568' },
+                        collisionFilter: { category: CATEGORIES.GROUND }
+                    }
+                );
+                bodies.push(floor);
+                
+                // Arena boundaries (kinematic for sudden death)
+                const boundaries = {
+                    left: Matter.Bodies.rectangle(
+                        10, GAME_HEIGHT/2, 20, GAME_HEIGHT,
+                        { isStatic: true, label: 'wall_left', render: { fillStyle: '#2D3748' } }
+                    ),
+                    right: Matter.Bodies.rectangle(
+                        GAME_WIDTH - 10, GAME_HEIGHT/2, 20, GAME_HEIGHT,
+                        { isStatic: true, label: 'wall_right', render: { fillStyle: '#2D3748' } }
+                    ),
+                    ceiling: Matter.Bodies.rectangle(
+                        GAME_WIDTH/2, 10, GAME_WIDTH, 20,
+                        { isStatic: true, label: 'ceiling', render: { fillStyle: '#2D3748' } }
+                    )
+                };
+                
+                Object.values(boundaries).forEach(boundary => {
+                    boundary.collisionFilter.category = CATEGORIES.GROUND;
+                    bodies.push(boundary);
+                });
+                
+                // Randomly select 1-2 features
+                const features = [
+                    'hill', 'pit', 'seesaw', 'islands', 'stairs'
+                ];
+                const selectedFeatures = [];
+                const numFeatures = 1 + Math.floor(Math.random() * 2);
+                
+                for (let i = 0; i < numFeatures; i++) {
+                    const feature = features[Math.floor(Math.random() * features.length)];
+                    if (!selectedFeatures.includes(feature)) {
+                        selectedFeatures.push(feature);
+                        const featureBodies = this.generateFeature(feature);
+                        bodies.push(...featureBodies);
+                    }
+                }
+                
+                return { bodies, boundaries };
+            }
+            
+            static generateFeature(feature) {
+                const bodies = [];
+                
+                switch(feature) {
+                    case 'hill':
+                        // Trapezoid hill in center
+                        const hillHeight = 100 + Math.random() * 200;
+                        const hillWidth = 300 + Math.random() * 200;
+                        const slope = Math.tan(Math.PI/6); // 30 degree max
+                        
+                        const hill = Matter.Bodies.trapezoid(
+                            GAME_WIDTH/2,
+                            GAME_HEIGHT - 150 - hillHeight/2,
+                            hillWidth,
+                            hillHeight,
+                            0.3,
+                            {
+                                isStatic: true,
+                                render: { fillStyle: '#48BB78' },
+                                collisionFilter: { category: CATEGORIES.GROUND }
+                            }
+                        );
+                        bodies.push(hill);
+                        break;
+                        
+                    case 'pit':
+                        // Two elevated platforms with gap
+                        const platformHeight = 60;
+                        const gapWidth = 200 + Math.random() * 150;
+                        
+                        const leftPlatform = Matter.Bodies.rectangle(
+                            GAME_WIDTH/2 - gapWidth/2 - 150,
+                            GAME_HEIGHT - 150,
+                            200,
+                            platformHeight,
+                            {
+                                isStatic: true,
+                                render: { fillStyle: '#ED8936' },
+                                collisionFilter: { category: CATEGORIES.GROUND }
+                            }
+                        );
+                        
+                        const rightPlatform = Matter.Bodies.rectangle(
+                            GAME_WIDTH/2 + gapWidth/2 + 150,
+                            GAME_HEIGHT - 150,
+                            200,
+                            platformHeight,
+                            {
+                                isStatic: true,
+                                render: { fillStyle: '#ED8936' },
+                                collisionFilter: { category: CATEGORIES.GROUND }
+                            }
+                        );
+                        
+                        bodies.push(leftPlatform, rightPlatform);
+                        break;
+                        
+                    case 'seesaw':
+                        // Pivoted platform
+                        const seesaw = Matter.Bodies.rectangle(
+                            GAME_WIDTH/2,
+                            GAME_HEIGHT - 200,
+                            400,
+                            20,
+                            {
+                                render: { fillStyle: '#9F7AEA' }
+                            }
+                        );
+                        
+                        const pivot = Matter.Constraint.create({
+                            bodyA: seesaw,
+                            pointA: { x: 0, y: 0 },
+                            pointB: { x: GAME_WIDTH/2, y: GAME_HEIGHT - 200 },
+                            stiffness: 1,
+                            length: 0
+                        });
+                        
+                        seesaw.collisionFilter.category = CATEGORIES.GROUND;
+                        bodies.push(seesaw, pivot);
+                        break;
+                        
+                    case 'islands':
+                        // Floating platforms
+                        const numIslands = 3 + Math.floor(Math.random() * 3);
+                        for (let i = 0; i < numIslands; i++) {
+                            const x = 200 + Math.random() * (GAME_WIDTH - 400);
+                            const y = 300 + Math.random() * 200;
+                            const width = 80 + Math.random() * 100;
+                            const height = 20 + Math.random() * 30;
+                            
+                            const island = Matter.Bodies.rectangle(
+                                x, y, width, height,
+                                {
+                                    isStatic: true,
+                                    render: { fillStyle: '#38B2AC' },
+                                    collisionFilter: { category: CATEGORIES.GROUND }
+                                }
+                            );
+                            bodies.push(island);
+                        }
+                        break;
+                        
+                    case 'stairs':
+                        // Step platforms
+                        const numSteps = 4 + Math.floor(Math.random() * 3);
+                        const stepWidth = 100;
+                        const stepHeight = 30;
+                        
+                        for (let i = 0; i < numSteps; i++) {
+                            const x = 200 + i * 120;
+                            const y = GAME_HEIGHT - 150 - i * 40;
+                            
+                            const step = Matter.Bodies.rectangle(
+                                x, y, stepWidth, stepHeight,
+                                {
+                                    isStatic: true,
+                                    render: { fillStyle: '#F56565' },
+                                    collisionFilter: { category: CATEGORIES.GROUND }
+                                }
+                            );
+                            bodies.push(step);
+                        }
+                        break;
+                }
+                
+                return bodies;
+            }
+        }
+
+        // ===== GAME MANAGER =====
+        class GameManager {
+            constructor() {
+                this.engine = Matter.Engine.create({
+                    gravity: { x: 0, y: 1.2 }
+                });
+                
+                this.world = this.engine.world;
+                this.cars = [];
+                this.level = null;
+                this.particleSystem = new ParticleSystem();
+                this.gameState = 'playing';
+                this.scores = { p1: 0, p2: 0 };
+                this.roundTime = 0;
+                this.slowMotion = false;
+                this.slowMotionTimer = 0;
+                this.suddenDeathMode = null;
+                this.suddenDeathTimer = 0;
+                this.camera = {
+                    x: GAME_WIDTH/2,
+                    y: GAME_HEIGHT/2,
+                    zoom: 1,
+                    targetZoom: 1
+                };
+                
+                this.setupCollisionHandlers();
+            }
+            
+            setupCollisionHandlers() {
+                Matter.Events.on(this.engine, 'collisionStart', (event) => {
+                    const pairs = event.pairs;
+                    
+                    pairs.forEach(pair => {
+                        // Check for head collisions (knockout)
+                        const bodies = [pair.bodyA, pair.bodyB];
+                        const labels = bodies.map(b => b.label);
+                        
+                        // Head vs anything (except own car parts)
+                        if (labels.includes('head_1') || labels.includes('head_2')) {
+                            const head = labels.includes('head_1') ? bodies[0] : bodies[1];
+                            const other = head === bodies[0] ? bodies[1] : bodies[0];
+                            const playerNum = head.label === 'head_1' ? 1 : 2;
+                            
+                            // Don't count collisions with own car parts
+                            if (!other.label || !other.label.includes(`_${playerNum}`)) {
+                                this.handleKnockout(playerNum, head.position);
+                            }
+                        }
+                        
+                        // Check for wheel detachment
+                        if (pair.collision && pair.collision.normalImpulse > KNOCKOUT_IMPULSE) {
+                            this.checkWheelDetachment(pair);
+                        }
+                    });
+                });
+            }
+            
+            handleKnockout(loserNum, position) {
+                const car = this.cars.find(c => c.playerNumber === loserNum);
+                if (car && car.isAlive) {
+                    car.isAlive = false;
+                    
+                    // Slow motion effect
+                    this.slowMotion = true;
+                    this.slowMotionTimer = 1000;
+                    Matter.Engine.update(this.engine, 1000/60);
+                    
+                    // Particle explosion
+                    const color = loserNum === 1 ? 'hsl(220, 100%, 70%)' : 'hsl(10, 100%, 70%)';
+                    this.particleSystem.createExplosion(position.x, position.y, color);
+                    
+                    // Update scores
+                    const winnerNum = loserNum === 1 ? 2 : 1;
+                    this.scores[`p${winnerNum}`]++;
+                    
+                    // Round reset after delay
+                    setTimeout(() => {
+                        this.resetRound();
+                    }, 2000);
+                }
+            }
+            
+            checkWheelDetachment(pair) {
+                // Check if constraint should break
+                this.cars.forEach(car => {
+                    car.constraints.forEach((constraint, index) => {
+                        if (constraint.bodyA === pair.bodyA || constraint.bodyA === pair.bodyB ||
+                            constraint.bodyB === pair.bodyA || constraint.bodyB === pair.bodyB) {
+                            // Remove constraint (wheel detaches)
+                            Matter.World.remove(this.world, constraint);
+                            car.constraints.splice(index, 1);
+                        }
+                    });
+                });
+            }
+            
+            startNewGame() {
+                this.scores = { p1: 0, p2: 0 };
+                this.resetRound();
+            }
+            
+            resetRound() {
+                // Clear existing bodies
+                Matter.World.clear(this.world, false);
+                Matter.Engine.clear(this.engine);
+                
+                // Generate new level
+                this.level = LevelGenerator.generateLevel(this.world);
+                Matter.World.add(this.world, this.level.bodies);
+                
+                // Generate new cars
+                const car1 = CarGenerator.generateCar(this.engine, P1_START, 1);
+                const car2 = CarGenerator.generateCar(this.engine, P2_START, 2);
+                
+                // Add controllers
+                car1.controller = new CarController(car1, true);
+                car2.controller = new CarController(car2, false);
+                
+                // Add AI to player 2 for PVE
+                car2.ai = new AIController(car2, car1);
+                
+                this.cars = [car1, car2];
+                
+                // Add all car parts to world
+                this.cars.forEach(car => {
+                    Matter.World.add(this.world, [car.chassis, ...car.wheels, car.head, ...car.constraints]);
+                });
+                
+                // Reset game state
+                this.gameState = 'playing';
+                this.roundTime = 0;
+                this.slowMotion = false;
+                this.suddenDeathMode = null;
+                this.suddenDeathTimer = 0;
+            }
+            
+            update(deltaTime) {
+                if (this.gameState !== 'playing') return;
+                
+                // Apply slow motion
+                const timeScale = this.slowMotion ? 0.1 : 1.0;
+                const scaledDelta = deltaTime * timeScale;
+                
+                if (this.slowMotion) {
+                    this.slowMotionTimer -= deltaTime;
+                    if (this.slowMotionTimer <= 0) {
+                        this.slowMotion = false;
+                    }
+                }
+                
+                // Update physics
+                Matter.Engine.update(this.engine, scaledDelta);
+                
+                // Update cars
+                this.cars.forEach(car => {
+                    if (car.controller) car.controller.update();
+                    if (car.ai) car.ai.update(scaledDelta);
+                });
+                
+                // Update particles
+                this.particleSystem.update(scaledDelta);
+                
+                // Update round time and check for sudden death
+                this.roundTime += deltaTime;
+                if (this.roundTime > MAX_ROUND_TIME && !this.suddenDeathMode) {
+                    this.activateSuddenDeath();
+                }
+                
+                // Update sudden death if active
+                if (this.suddenDeathMode) {
+                    this.updateSuddenDeath(scaledDelta);
+                }
+                
+                // Update camera
+                this.updateCamera();
+            }
+            
+            activateSuddenDeath() {
+                const modes = ['crusher', 'ceiling', 'water'];
+                this.suddenDeathMode = modes[Math.floor(Math.random() * modes.length)];
+                this.suddenDeathTimer = 0;
+            }
+            
+            updateSuddenDeath(deltaTime) {
+                this.suddenDeathTimer += deltaTime;
+                
+                switch (this.suddenDeathMode) {
+                    case 'crusher':
+                        // Move walls inward
+                        if (this.level.boundaries.left) {
+                            Matter.Body.setPosition(this.level.boundaries.left, {
+                                x: 10 + this.suddenDeathTimer * 0.05,
+                                y: GAME_HEIGHT/2
+                            });
+                        }
+                        if (this.level.boundaries.right) {
+                            Matter.Body.setPosition(this.level.boundaries.right, {
+                                x: GAME_WIDTH - 10 - this.suddenDeathTimer * 0.05,
+                                y: GAME_HEIGHT/2
+                            });
+                        }
+                        break;
+                        
+                    case 'ceiling':
+                        // Lower ceiling
+                        if (this.level.boundaries.ceiling) {
+                            Matter.Body.setPosition(this.level.boundaries.ceiling, {
+                                x: GAME_WIDTH/2,
+                                y: 10 + this.suddenDeathTimer * 0.1
+                            });
+                        }
+                        break;
+                        
+                    case 'water':
+                        // Rising water (death sensor)
+                        if (!this.waterSensor) {
+                            this.waterSensor = Matter.Bodies.rectangle(
+                                GAME_WIDTH/2,
+                                GAME_HEIGHT + 50,
+                                GAME_WIDTH,
+                                50,
+                                {
+                                    isStatic: true,
+                                    isSensor: true,
+                                    label: 'water',
+                                    collisionFilter: { category: CATEGORIES.DEATH_SENSOR }
+                                }
+                            );
+                            Matter.World.add(this.world, this.waterSensor);
+                        }
+                        
+                        Matter.Body.setPosition(this.waterSensor, {
+                            x: GAME_WIDTH/2,
+                            y: GAME_HEIGHT + 50 - this.suddenDeathTimer * 0.08
+                        });
+                        break;
+                }
+            }
+            
+            updateCamera() {
+                if (this.cars.length < 2 || !this.cars[0].isAlive || !this.cars[1].isAlive) return;
+                
+                const p1Pos = this.cars[0].chassis.position;
+                const p2Pos = this.cars[1].chassis.position;
+                
+                // Calculate center point
+                this.camera.x = (p1Pos.x + p2Pos.x) / 2;
+                this.camera.y = (p1Pos.y + p2Pos.y) / 2;
+                
+                // Calculate distance between cars
+                const dx = p2Pos.x - p1Pos.x;
+                const dy = p2Pos.y - p1Pos.y;
+                const distance = Math.sqrt(dx * dx + dy * dy);
+                
+                // Adjust zoom based on distance
+                const minZoom = 0.8;
+                const maxZoom = 1.5;
+                const targetZoom = Math.max(minZoom, Math.min(maxZoom, 1 - distance / 1000));
+                
+                // Smooth zoom transition
+                this.camera.targetZoom += (targetZoom - this.camera.targetZoom) * 0.1;
+                this.camera.zoom += (this.camera.targetZoom - this.camera.zoom) * 0.1;
+            }
+            
+            handleKeyDown(key) {
+                this.cars.forEach(car => {
+                    if (car.controller) {
+                        car.controller.setKey(key, true);
+                    }
+                });
+            }
+            
+            handleKeyUp(key) {
+                this.cars.forEach(car => {
+                    if (car.controller) {
+                        car.controller.setKey(key, false);
+                    }
+                });
+            }
+            
+            render(ctx) {
+                // Clear canvas
+                ctx.fillStyle = '#1A202C';
+                ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+                
+                // Apply camera transform
+                ctx.save();
+                ctx.translate(ctx.canvas.width/2, ctx.canvas.height/2);
+                ctx.scale(this.camera.zoom, this.camera.zoom);
+                ctx.translate(-this.camera.x, -this.camera.y);
+                
+                // Draw grid background
+                this.drawGrid(ctx);
+                
+                // Draw level
+                this.renderLevel(ctx);
+                
+                // Draw cars
+                this.cars.forEach(car => this.renderCar(ctx, car));
+                
+                // Draw particles
+                this.particleSystem.render(ctx);
+                
+                ctx.restore();
+            }
+            
+            drawGrid(ctx) {
+                const gridSize = 50;
+                const offsetX = this.camera.x % gridSize;
+                const offsetY = this.camera.y % gridSize;
+                
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+                ctx.lineWidth = 1;
+                
+                // Vertical lines
+                for (let x = -offsetX; x < GAME_WIDTH; x += gridSize) {
+                    ctx.beginPath();
+                    ctx.moveTo(x, 0);
+                    ctx.lineTo(x, GAME_HEIGHT);
+                    ctx.stroke();
+                }
+                
+                // Horizontal lines
+                for (let y = -offsetY; y < GAME_HEIGHT; y += gridSize) {
+                    ctx.beginPath();
+                    ctx.moveTo(0, y);
+                    ctx.lineTo(GAME_WIDTH, y);
+                    ctx.stroke();
+                }
+            }
+            
+            renderLevel(ctx) {
+                // Render all bodies in the world
+                this.world.bodies.forEach(body => {
+                    if (!body.render.visible) return;
+                    
+                    ctx.save();
+                    ctx.translate(body.position.x, body.position.y);
+                    ctx.rotate(body.angle);
+                    
+                    if (body.render.fillStyle) {
+                        ctx.fillStyle = body.render.fillStyle;
+                    }
+                    
+                    if (body.circleRadius) {
+                        // Circle
+                        ctx.beginPath();
+                        ctx.arc(0, 0, body.circleRadius, 0, Math.PI * 2);
+                        ctx.fill();
+                    } else if (body.vertices) {
+                        // Polygon
+                        ctx.beginPath();
+                        ctx.moveTo(body.vertices[0].x, body.vertices[0].y);
+                        for (let i = 1; i < body.vertices.length; i++) {
+                            ctx.lineTo(body.vertices[i].x, body.vertices[i].y);
+                        }
+                        ctx.closePath();
+                        ctx.fill();
+                    }
+                    
+                    ctx.restore();
+                });
+            }
+            
+            renderCar(ctx, car) {
+                if (!car.isAlive) return;
+                
+                // Render chassis
+                ctx.save();
+                ctx.translate(car.chassis.position.x, car.chassis.position.y);
+                ctx.rotate(car.chassis.angle);
+                
+                // Draw chassis shape
+                ctx.fillStyle = car.colors.chassis;
+                ctx.beginPath();
+                ctx.moveTo(car.chassis.vertices[0].x, car.chassis.vertices[0].y);
+                for (let i = 1; i < car.chassis.vertices.length; i++) {
+                    ctx.lineTo(car.chassis.vertices[i].x, car.chassis.vertices[i].y);
+                }
+                ctx.closePath();
+                ctx.fill();
+                
+                // Draw chassis outline
+                ctx.strokeStyle = '#FFFFFF';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+                
+                ctx.restore();
+                
+                // Render wheels
+                car.wheels.forEach(wheel => {
+                    ctx.save();
+                    ctx.translate(wheel.position.x, wheel.position.y);
+                    ctx.rotate(wheel.angle);
+                    
+                    // Wheel body
+                    ctx.fillStyle = car.colors.wheel;
+                    ctx.beginPath();
+                    ctx.arc(0, 0, wheel.circleRadius, 0, Math.PI * 2);
+                    ctx.fill();
+                    
+                    // Wheel spokes
+                    ctx.strokeStyle = '#000000';
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    ctx.moveTo(0, 0);
+                    ctx.lineTo(wheel.circleRadius, 0);
+                    ctx.moveTo(0, 0);
+                    ctx.lineTo(0, wheel.circleRadius);
+                    ctx.moveTo(0, 0);
+                    ctx.lineTo(-wheel.circleRadius, 0);
+                    ctx.moveTo(0, 0);
+                    ctx.lineTo(0, -wheel.circleRadius);
+                    ctx.stroke();
+                    
+                    ctx.restore();
+                });
+                
+                // Render head
+                ctx.save();
+                ctx.translate(car.head.position.x, car.head.position.y);
+                
+                ctx.fillStyle = car.colors.head;
+                ctx.beginPath();
+                ctx.arc(0, 0, car.head.circleRadius, 0, Math.PI * 2);
+                ctx.fill();
+                
+                // Head outline
+                ctx.strokeStyle = '#FFFFFF';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+                
+                // Skull icon for danger
+                ctx.fillStyle = '#000000';
+                ctx.font = '14px Arial';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText('💀', 0, 0);
+                
+                ctx.restore();
+                
+                // Render suspension constraints
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+                ctx.lineWidth = 2;
+                car.constraints.forEach(constraint => {
+                    if (constraint.bodyA && constraint.bodyB) {
+                        ctx.beginPath();
+                        ctx.moveTo(constraint.bodyA.position.x, constraint.bodyA.position.y);
+                        ctx.lineTo(constraint.bodyB.position.x, constraint.bodyB.position.y);
+                        ctx.stroke();
+                    }
+                });
+            }
+        }
+
+        // ===== REACT COMPONENTS =====
+        function Game() {
+            const canvasRef = useRef(null);
+            const gameManagerRef = useRef(null);
+            const animationRef = useRef(null);
+            const lastTimeRef = useRef(0);
+            
+            const [scores, setScores] = useState({ p1: 0, p2: 0 });
+            const [roundTime, setRoundTime] = useState(0);
+            const [gameMode, setGameMode] = useState('pvp'); // 'pvp' or 'pve'
+            const [gameState, setGameState] = useState('menu'); // 'menu', 'playing', 'paused'
+            
+            // Initialize game
+            useEffect(() => {
+                const canvas = canvasRef.current;
+                if (!canvas) return;
+                
+                const ctx = canvas.getContext('2d');
+                gameManagerRef.current = new GameManager();
+                
+                // Handle keyboard input
+                const handleKeyDown = (e) => {
+                    if (gameManagerRef.current) {
+                        gameManagerRef.current.handleKeyDown(e.key);
+                    }
+                    
+                    // Space to pause
+                    if (e.key === ' ' && gameState === 'playing') {
+                        setGameState('paused');
+                    } else if (e.key === ' ' && gameState === 'paused') {
+                        setGameState('playing');
+                    }
+                };
+                
+                const handleKeyUp = (e) => {
+                    if (gameManagerRef.current) {
+                        gameManagerRef.current.handleKeyUp(e.key);
+                    }
+                };
+                
+                window.addEventListener('keydown', handleKeyDown);
+                window.addEventListener('keyup', handleKeyUp);
+                
+                // Game loop
+                const gameLoop = (currentTime) => {
+                    if (!lastTimeRef.current) lastTimeRef.current = currentTime;
+                    const deltaTime = currentTime - lastTimeRef.current;
+                    lastTimeRef.current = currentTime;
+                    
+                    if (gameState === 'playing' && gameManagerRef.current) {
+                        gameManagerRef.current.update(deltaTime);
+                        
+                        // Update state from game manager
+                        setScores({...gameManagerRef.current.scores});
+                        setRoundTime(gameManagerRef.current.roundTime);
+                        
+                        // Render
+                        gameManagerRef.current.render(ctx);
+                    }
+                    
+                    animationRef.current = requestAnimationFrame(gameLoop);
+                };
+                
+                animationRef.current = requestAnimationFrame(gameLoop);
+                
+                // Cleanup
+                return () => {
+                    cancelAnimationFrame(animationRef.current);
+                    window.removeEventListener('keydown', handleKeyDown);
+                    window.removeEventListener('keyup', handleKeyUp);
+                };
+            }, [gameState]);
+            
+            const startGame = (mode) => {
+                setGameMode(mode);
+                setGameState('playing');
+                if (gameManagerRef.current) {
+                    gameManagerRef.current.startNewGame();
+                }
+            };
+            
+            const resetGame = () => {
+                if (gameManagerRef.current) {
+                    gameManagerRef.current.resetRound();
+                    setScores({ p1: 0, p2: 0 });
+                    setRoundTime(0);
+                }
+            };
+            
+            const formatTime = (ms) => {
+                const seconds = Math.floor(ms / 1000);
+                const remainingMs = ms % 1000;
+                return `${seconds}.${Math.floor(remainingMs / 100)}`;
+            };
+            
+            return (
+                React.createElement('div', { className: 'relative w-full h-screen' },
+                    // Game Canvas
+                    React.createElement('canvas', {
+                        ref: canvasRef,
+                        width: GAME_WIDTH,
+                        height: GAME_HEIGHT,
+                        className: 'absolute top-0 left-0 w-full h-full'
+                    }),
+                    
+                    // UI Overlay
+                    React.createElement('div', { className: 'absolute top-0 left-0 w-full p-6' },
+                        // Scores
+                        React.createElement('div', { className: 'flex justify-between items-center mb-4' },
+                            React.createElement('div', { className: 'text-3xl font-bold text-blue-400' },
+                                `Player 1: ${scores.p1}`
+                            ),
+                            React.createElement('div', { className: 'text-2xl font-mono' },
+                                `Time: ${formatTime(roundTime)}`
+                            ),
+                            React.createElement('div', { className: 'text-3xl font-bold text-red-400' },
+                                `Player 2: ${scores.p2}`
+                            )
+                        ),
+                        
+                        // Controls Info
+                        React.createElement('div', { className: 'flex justify-center gap-8 text-lg mb-4' },
+                            React.createElement('div', { className: 'text-center' },
+                                React.createElement('div', { className: 'font-bold text-blue-300' }, 'Player 1'),
+                                React.createElement('div', {}, 'A = Left/Brake'),
+                                React.createElement('div', {}, 'D = Right/Gas')
+                            ),
+                            React.createElement('div', { className: 'text-center' },
+                                React.createElement('div', { className: 'font-bold text-red-300' }, 'Player 2'),
+                                React.createElement('div', {}, '← = Left/Brake'),
+                                React.createElement('div', {}, '→ = Right/Gas')
+                            ),
+                            React.createElement('div', { className: 'text-center' },
+                                React.createElement('div', { className: 'font-bold text-yellow-300' }, 'Game'),
+                                React.createElement('div', {}, 'SPACE = Pause'),
+                                React.createElement('div', {}, 'R = Restart')
+                            )
+                        )
+                    ),
+                    
+                    // Menu / Pause Screens
+                    (gameState === 'menu' || gameState === 'paused') && 
+                    React.createElement('div', { 
+                        className: `absolute inset-0 flex flex-col items-center justify-center bg-black bg-opacity-80 ${gameManagerRef.current?.slowMotion ? 'slow-motion' : ''}`
+                    },
+                        React.createElement('h1', { className: 'text-6xl font-bold mb-8 text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-red-400' },
+                            'DRIVE AHEAD!'
+                        ),
+                        
+                        gameState === 'menu' && 
+                        React.createElement('div', { className: 'flex flex-col gap-4 items-center' },
+                            React.createElement('button', {
+                                className: 'px-8 py-4 text-2xl bg-gradient-to-r from-blue-600 to-purple-600 rounded-lg hover:opacity-90 transition',
+                                onClick: () => startGame('pvp')
+                            }, 'PLAYER VS PLAYER'),
+                            React.createElement('button', {
+                                className: 'px-8 py-4 text-2xl bg-gradient-to-r from-green-600 to-blue-600 rounded-lg hover:opacity-90 transition',
+                                onClick: () => startGame('pve')
+                            }, 'PLAYER VS AI'),
+                            React.createElement('div', { className: 'mt-8 text-lg text-gray-300 max-w-lg text-center' },
+                                'Knock out your opponent by hitting their head! Procedurally generated cars and maps every round. Sudden death activates after 15 seconds!'
+                            )
+                        ),
+                        
+                        gameState === 'paused' && 
+                        React.createElement('div', { className: 'flex flex-col gap-4 items-center' },
+                            React.createElement('h2', { className: 'text-4xl font-bold text-yellow-300' }, 'GAME PAUSED'),
+                            React.createElement('button', {
+                                className: 'px-8 py-4 text-2xl bg-gradient-to-r from-green-600 to-blue-600 rounded-lg hover:opacity-90 transition',
+                                onClick: () => setGameState('playing')
+                            }, 'RESUME'),
+                            React.createElement('button', {
+                                className: 'px-8 py-4 text-2xl bg-gradient-to-r from-gray-600 to-gray-800 rounded-lg hover:opacity-90 transition',
+                                onClick: resetGame
+                            }, 'RESTART ROUND'),
+                            React.createElement('button', {
+                                className: 'px-8 py-4 text-2xl bg-gradient-to-r from-red-600 to-orange-600 rounded-lg hover:opacity-90 transition',
+                                onClick: () => setGameState('menu')
+                            }, 'MAIN MENU')
+                        ),
+                        
+                        // Game Features
+                        React.createElement('div', { className: 'mt-8 grid grid-cols-3 gap-4 text-sm text-gray-300' },
+                            React.createElement('div', { className: 'text-center' },
+                                React.createElement('div', { className: 'font-bold text-green-400' }, 'Procedural Cars'),
+                                React.createElement('div', {}, 'Unique designs every match')
+                            ),
+                            React.createElement('div', { className: 'text-center' },
+                                React.createElement('div', { className: 'font-bold text-purple-400' }, 'Soft-Body Physics'),
+                                React.createElement('div', {}, 'Bouncy suspension, wheel detachment')
+                            ),
+                            React.createElement('div', { className: 'text-center' },
+                                React.createElement('div', { className: 'font-bold text-yellow-400' }, 'Dynamic Maps'),
+                                React.createElement('div', {}, 'Randomly generated arenas')
+                            )
+                        )
+                    ),
+                    
+                    // Sudden Death Warning
+                    {gameManagerRef.current?.suddenDeathMode && 
+                     gameManagerRef.current.roundTime > MAX_ROUND_TIME &&
+                     React.createElement('div', { className: 'absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 animate-pulse' },
+                        React.createElement('div', { className: 'text-4xl font-bold text-red-500' },
+                            `SUDDEN DEATH: ${gameManagerRef.current.suddenDeathMode.toUpperCase()}!`
+                        )
+                    )}
+                )
+            );
+        }
+
+        // Render the app
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(React.createElement(Game));
+    </script>
+</body>
+</html>
